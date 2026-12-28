@@ -289,7 +289,12 @@ async def test_g5_retries_backoff_dlq_and_redrive(
     assert redrive_resp.json()["status"] == "PENDING"
 
     should_fail = False
-    assert await worker.run_once() is True
+    # Drain both the follow-up WORKFLOW task (enqueued on DEAD) and the redriven ACTIVITY task.
+    ran = 0
+    while await worker.run_once():
+        ran += 1
+        assert ran <= 5
+    assert ran >= 1
 
     async with pool.acquire() as conn:
         task_row = await conn.fetchrow("SELECT status FROM tasks WHERE id = $1", task_id)

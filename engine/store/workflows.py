@@ -92,6 +92,75 @@ async def _enqueue_workflow_task(
     return task_id
 
 
+async def create_workflow_tx(
+    conn: asyncpg.Connection,
+    workflow_type: str,
+    workflow_input: dict[str, Any],
+    client_key: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Create a workflow inside an existing transaction.
+
+    Returns (workflow_dict, created).
+    If client_key already exists, returns the existing workflow with created=False
+    and does NOT append a duplicate WorkflowStarted event or enqueue a duplicate task.
+    """
+    new_id = uuid.uuid4()
+
+    if client_key is not None:
+        inserted_id = await conn.fetchval(
+            """
+            INSERT INTO workflows (id, type, client_key, input, status)
+            VALUES ($1, $2, $3, $4, 'RUNNING')
+            ON CONFLICT (client_key) DO NOTHING
+            RETURNING id
+            """,
+            new_id,
+            workflow_type,
+            client_key,
+            workflow_input,
+        )
+    else:
+        inserted_id = await conn.fetchval(
+            """
+            INSERT INTO workflows (id, type, client_key, input, status)
+            VALUES ($1, $2, NULL, $3, 'RUNNING')
+            RETURNING id
+            """,
+            new_id,
+            workflow_type,
+            workflow_input,
+        )
+
+    if inserted_id is not None:
+        await append_event(
+            conn,
+            inserted_id,
+            "WorkflowStarted",
+            {"type": workflow_type, "input": workflow_input},
+        )
+        await _enqueue_workflow_task(conn, inserted_id)
+        row = await conn.fetchrow(
+            """
+            SELECT id, type, client_key, input, status, result, created_at, updated_at
+            FROM workflows
+            WHERE id = $1
+            """,
+            inserted_id,
+        )
+        return dict(row), True
+
+    # ON CONFLICT triggered: fetch and return the existing workflow row.
+    existing = await conn.fetchrow(
+        """
+        SELECT id, type, client_key, input, status, result, created_at, updated_at
+        FROM workflows
+        WHERE client_key = $1
+        """,
+        client_key,
+    )
+    return dict(existing), False
+
+
 async def create_workflow(
     pool: asyncpg.Pool,
     workflow_type: str,
@@ -104,63 +173,14 @@ async def create_workflow(
     If client_key already exists, returns the existing workflow with created=False
     and does NOT append a duplicate WorkflowStarted event or enqueue a duplicate task.
     """
-    new_id = uuid.uuid4()
-
     async with pool.acquire() as conn:
         async with conn.transaction():
-            if client_key is not None:
-                inserted_id = await conn.fetchval(
-                    """
-                    INSERT INTO workflows (id, type, client_key, input, status)
-                    VALUES ($1, $2, $3, $4, 'RUNNING')
-                    ON CONFLICT (client_key) DO NOTHING
-                    RETURNING id
-                    """,
-                    new_id,
-                    workflow_type,
-                    client_key,
-                    workflow_input,
-                )
-            else:
-                inserted_id = await conn.fetchval(
-                    """
-                    INSERT INTO workflows (id, type, client_key, input, status)
-                    VALUES ($1, $2, NULL, $3, 'RUNNING')
-                    RETURNING id
-                    """,
-                    new_id,
-                    workflow_type,
-                    workflow_input,
-                )
-
-            if inserted_id is not None:
-                await append_event(
-                    conn,
-                    inserted_id,
-                    "WorkflowStarted",
-                    {"type": workflow_type, "input": workflow_input},
-                )
-                await _enqueue_workflow_task(conn, inserted_id)
-                row = await conn.fetchrow(
-                    """
-                    SELECT id, type, client_key, input, status, result, created_at, updated_at
-                    FROM workflows
-                    WHERE id = $1
-                    """,
-                    inserted_id,
-                )
-                return dict(row), True
-
-            # ON CONFLICT triggered: fetch and return the existing workflow row.
-            existing = await conn.fetchrow(
-                """
-                SELECT id, type, client_key, input, status, result, created_at, updated_at
-                FROM workflows
-                WHERE client_key = $1
-                """,
-                client_key,
+            return await create_workflow_tx(
+                conn,
+                workflow_type=workflow_type,
+                workflow_input=workflow_input,
+                client_key=client_key,
             )
-            return dict(existing), False
 
 
 async def get_workflow(

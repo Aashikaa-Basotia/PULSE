@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, AsyncIterator
 
 import asyncpg
@@ -15,6 +16,11 @@ from engine.store.dlq import (
     redrive_dead_letter,
 )
 from engine.store.migrate import run_migrations
+from engine.store.schedules import (
+    InvalidCronError,
+    create_schedule,
+    list_schedules,
+)
 from engine.store.workflows import (
     WorkflowNotFoundError,
     WorkflowTerminalError,
@@ -35,6 +41,14 @@ class StartWorkflowRequest(BaseModel):
 class SignalWorkflowRequest(BaseModel):
     name: str = Field(..., min_length=1)
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateScheduleRequest(BaseModel):
+    workflow_type: str = Field(..., min_length=1)
+    input: dict[str, Any] = Field(default_factory=dict)
+    cron: str = Field(..., min_length=1)
+    next_run_at: datetime | None = None
+    enabled: bool = True
 
 
 def _serialize_workflow(row: dict[str, Any], *, created: bool | None = None) -> dict[str, Any]:
@@ -60,6 +74,17 @@ def _serialize_event(row: dict[str, Any]) -> dict[str, Any]:
         "type": row["type"],
         "payload": ensure_json_value(row["payload"]),
         "created_at": row["created_at"].isoformat(),
+    }
+
+
+def _serialize_schedule(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "workflow_type": row["workflow_type"],
+        "input": ensure_json_value(row["input"]) if row["input"] is not None else {},
+        "cron": row["cron"],
+        "next_run_at": row["next_run_at"].isoformat(),
+        "enabled": bool(row["enabled"]),
     }
 
 
@@ -187,6 +212,32 @@ def create_app(
             "attempt": row["attempt"],
             "last_error": row["last_error"],
         }
+
+    @app.post("/schedules", status_code=status.HTTP_201_CREATED)
+    async def post_schedule(
+        body: CreateScheduleRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        try:
+            row = await create_schedule(
+                _pool(request),
+                workflow_type=body.workflow_type,
+                input=body.input,
+                cron=body.cron,
+                next_run_at=body.next_run_at,
+                enabled=body.enabled,
+            )
+        except InvalidCronError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        return _serialize_schedule(row)
+
+    @app.get("/schedules")
+    async def get_schedules(request: Request, limit: int = 50) -> list[dict[str, Any]]:
+        rows = await list_schedules(_pool(request), limit=limit)
+        return [_serialize_schedule(row) for row in rows]
 
     return app
 

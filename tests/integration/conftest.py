@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from engine.store.db import create_db_pool
 from engine.store.migrate import run_migrations
 
 DATABASE_URL = os.environ.get(
@@ -18,7 +19,7 @@ DATABASE_URL = os.environ.get(
 
 @pytest_asyncio.fixture
 async def db_pool() -> AsyncIterator[asyncpg.Pool]:
-    pool = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=20)
+    pool = await create_db_pool(database_url=DATABASE_URL, min_size=1, max_size=20)
     await run_migrations(pool)
     yield pool
     await pool.close()

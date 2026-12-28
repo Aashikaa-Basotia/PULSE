@@ -43,5 +43,64 @@ services:
       timeout: 3s
       retries: 10
 
+  scheduler:
+    build: .
+    command: ["python", "-m", "engine.scheduler.main"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulse}:${POSTGRES_PASSWORD:-pulse}@postgres:5432/${POSTGRES_DB:-pulse}
+      REDIS_URL: redis://redis:6379/0
+      SCHEDULER_INTERVAL_SECONDS: ${SCHEDULER_INTERVAL_SECONDS:-0.5}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  fake-payment:
+    build: .
+    command: ["uvicorn", "fakes.payment:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${PAYMENT_PORT:-8002}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/stats')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  fake-inventory:
+    build: .
+    command: ["uvicorn", "fakes.inventory:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${INVENTORY_PORT:-8003}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/stats')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["python", "-m", "engine.worker.main"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulse}:${POSTGRES_PASSWORD:-pulse}@postgres:5432/${POSTGRES_DB:-pulse}
+      REDIS_URL: redis://redis:6379/0
+      PAYMENT_URL: http://fake-payment:8000
+      INVENTORY_URL: http://fake-inventory:8000
+      WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-10}
+      WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-0.05}
+      RETRY_BASE_SECONDS: ${RETRY_BASE_SECONDS:-0.5}
+      RETRY_CAP_SECONDS: ${RETRY_CAP_SECONDS:-5.0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      fake-payment:
+        condition: service_healthy
+      fake-inventory:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres_data:

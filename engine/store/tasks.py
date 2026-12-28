@@ -280,6 +280,106 @@ async def fail_task_atomic(
             return True
 
 
+async def complete_workflow_task_atomic(
+    pool: asyncpg.Pool,
+    task_id: uuid.UUID,
+    fencing_token: int,
+    *,
+    events: list[tuple[str, dict[str, Any]]] | None = None,
+    next_tasks: list[dict[str, Any]] | None = None,
+    timers: list[dict[str, Any]] | None = None,
+    workflow_status: str | None = None,
+    workflow_result: Any | None = None,
+) -> bool:
+    """Complete a WORKFLOW task atomically with fencing verification.
+
+    In one transaction:
+    - mark the WORKFLOW task DONE (checking fencing_token and status='LEASED')
+    - append any new workflow_events (locking parent workflows row FOR UPDATE)
+    - insert any scheduled activity/workflow tasks
+    - insert any timers
+    - optionally update workflows.status and workflows.result
+    """
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """
+                UPDATE tasks
+                SET status = 'DONE'
+                WHERE id = $1 AND fencing_token = $2 AND status = 'LEASED'
+                RETURNING workflow_id
+                """,
+                task_id,
+                fencing_token,
+            )
+            if row is None:
+                return False
+
+            workflow_id = row["workflow_id"]
+
+            if events:
+                for ev_type, ev_payload in events:
+                    await append_event(conn, workflow_id, ev_type, ev_payload)
+
+            if next_tasks:
+                for next_task in next_tasks:
+                    next_id = next_task.get("id") or uuid.uuid4()
+                    next_wf_id = next_task.get("workflow_id") or workflow_id
+                    await conn.execute(
+                        """
+                        INSERT INTO tasks (
+                          id,
+                          workflow_id,
+                          kind,
+                          command_id,
+                          activity_name,
+                          args,
+                          idempotency_key,
+                          status,
+                          max_attempts
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING', $8)
+                        """,
+                        next_id,
+                        next_wf_id,
+                        next_task["kind"],
+                        next_task.get("command_id"),
+                        next_task.get("activity_name"),
+                        next_task.get("args"),
+                        next_task.get("idempotency_key"),
+                        int(next_task.get("max_attempts", 5)),
+                    )
+
+            if timers:
+                for timer in timers:
+                    await conn.execute(
+                        """
+                        INSERT INTO timers (id, workflow_id, command_id, fire_at, fired)
+                        VALUES ($1, $2, $3, $4, false)
+                        """,
+                        timer.get("id") or uuid.uuid4(),
+                        timer.get("workflow_id") or workflow_id,
+                        int(timer["command_id"]),
+                        timer["fire_at"],
+                    )
+
+            if workflow_status is not None:
+                await conn.execute(
+                    """
+                    UPDATE workflows
+                    SET status = $2,
+                        result = $3,
+                        updated_at = now()
+                    WHERE id = $1
+                    """,
+                    workflow_id,
+                    workflow_status,
+                    workflow_result,
+                )
+
+            return True
+
+
 async def reap_expired_leases(pool: asyncpg.Pool) -> int:
     """Re-queue LEASED tasks whose lease_expires_at has passed."""
     async with pool.acquire() as conn:

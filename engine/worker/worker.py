@@ -13,6 +13,7 @@ from engine.core.retry import RetryPolicy, compute_backoff_delay, should_retry
 from engine.store.tasks import (
     claim_task,
     complete_task_atomic,
+    complete_workflow_task_atomic,
     extend_lease,
     fail_task_atomic,
     get_activity_result,
@@ -29,7 +30,18 @@ class TaskResult:
     activity_result: Any | None = None
 
 
-TaskHandler = Callable[[dict[str, Any]], Awaitable[TaskResult | None]]
+@dataclass(slots=True)
+class WorkflowTaskResult:
+    """Outcome returned by a WORKFLOW replay handler."""
+
+    events: list[tuple[str, dict[str, Any]]] | None = None
+    next_tasks: list[dict[str, Any]] | None = None
+    timers: list[dict[str, Any]] | None = None
+    workflow_status: str | None = None
+    workflow_result: Any | None = None
+
+
+TaskHandler = Callable[[dict[str, Any]], Awaitable[TaskResult | WorkflowTaskResult | None]]
 CompletionCallback = Callable[[dict[str, Any], bool], Awaitable[None]]
 
 
@@ -159,6 +171,11 @@ class Worker:
                         command_id=task.get("command_id"),
                     )
                 else:
+                    follow_up = (
+                        {"workflow_id": task["workflow_id"], "kind": "WORKFLOW"}
+                        if task.get("kind") == "ACTIVITY"
+                        else None
+                    )
                     await fail_task_atomic(
                         self.pool,
                         task_id=task_id,
@@ -166,21 +183,34 @@ class Worker:
                         error_msg=f"{type(exc).__name__}: {exc}",
                         dead_letter=True,
                         command_id=task.get("command_id"),
+                        next_task=follow_up,
                     )
                 if self.on_complete is not None:
                     await self.on_complete(task, False)
                 return True
 
-            won = await complete_task_atomic(
-                self.pool,
-                task_id=task_id,
-                fencing_token=fencing_token,
-                event_type=result.event_type,
-                event_payload=result.event_payload,
-                next_task=result.next_task,
-                idempotency_key=idempotency_key,
-                activity_result=result.activity_result,
-            )
+            if isinstance(result, WorkflowTaskResult):
+                won = await complete_workflow_task_atomic(
+                    self.pool,
+                    task_id=task_id,
+                    fencing_token=fencing_token,
+                    events=result.events,
+                    next_tasks=result.next_tasks,
+                    timers=result.timers,
+                    workflow_status=result.workflow_status,
+                    workflow_result=result.workflow_result,
+                )
+            else:
+                won = await complete_task_atomic(
+                    self.pool,
+                    task_id=task_id,
+                    fencing_token=fencing_token,
+                    event_type=result.event_type,
+                    event_payload=result.event_payload,
+                    next_task=result.next_task,
+                    idempotency_key=idempotency_key,
+                    activity_result=result.activity_result,
+                )
             if self.on_complete is not None:
                 await self.on_complete(task, won)
             return True
