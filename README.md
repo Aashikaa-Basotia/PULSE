@@ -41,11 +41,11 @@ flowchart LR
 
 ---
 
-## Core Guarantees (G1–G7)
+## Core Properties (G1–G7)
 
-Every guarantee is backed by automated tests in `tests/`.
+Every property is backed by automated tests in `tests/`.
 
-| # | Guarantee | Proven By |
+| # | Property | Proven By |
 | --- | --- | --- |
 | **G1** | No task is executed by two workers at once while a valid lease exists | `tests/integration/test_step2_workers.py` (concurrent claim & complete) |
 | **G2** | A stale worker (frozen past lease expiry, then resumed) cannot overwrite newer state | `tests/integration/test_step2_workers.py`, `tests/integration/test_step3_reliability.py` (fencing tokens) |
@@ -174,7 +174,7 @@ $env:DATABASE_URL="postgresql://pulse:pulse@localhost:5433/pulse"
 
 ```text
 PULSE/
-  README.md                 # Overview, architecture, guarantees, benchmarks, quick start
+  README.md                 # Overview, architecture, core properties, benchmarks, quick start
   docker-compose.yml        # Full stack: Postgres, Redis, API, Scheduler, N Workers, Fakes, Prometheus, Grafana
   docs/
     DESIGN.md               # Architecture decisions, trade-offs, and rejected alternatives
@@ -210,14 +210,6 @@ PULSE/
 
 ---
 
-## Design Decisions & Future Work
+## Design Decisions
 
-See [docs/DESIGN.md](docs/DESIGN.md) for trade-offs and rejected alternatives.
-
-**Planned / Future Work:**
-- History table partitioning and `continue-as-new` to bound `O(history)` replay cost on long-lived workflows.
-- `LISTEN/NOTIFY` or Redis Streams wake-ups to eliminate idle polling load at very high worker counts.
-- Parallel activity fan-out (`gather`) and per-activity rate limiting.
-- Multi-region replication and sharded task queues.
-- Multi-language SDKs and a thin LangGraph adapter running graph nodes as durable activities.
-- Re-exposing the dedicated interactive sub-views already present under `frontend/src/pages/` (`WorkflowsPage`, `EventHistoryPage`, `WorkersPage`, `DeadLetterQueuePage`, `SchedulesPage`, `ObservabilityPage`) alongside the streamlined single-page showcase.
+See [docs/DESIGN.md](docs/DESIGN.md) for architecture decisions, trade-offs, and rejected alternatives.
