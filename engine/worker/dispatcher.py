@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import asyncpg
 
 from engine.core.replay import replay_workflow
+from engine.observability.metrics import REPLAY_DURATION_SECONDS
+from engine.observability.tracing import activity_span, workflow_span
 from engine.store.workflows import get_workflow, get_workflow_events
 from engine.worker.worker import TaskResult, WorkflowTaskResult
 from sdk.decorators import ACTIVITY_REGISTRY, WORKFLOW_REGISTRY, current_idempotency_key
@@ -39,13 +42,16 @@ class TaskDispatcher:
             raise LookupError(f"Workflow '{wf['type']}' is not registered")
 
         events = await get_workflow_events(self.pool, workflow_id)
-        outcome = await replay_workflow(
-            workflow_id=workflow_id,
-            workflow_fn=wf_fn,
-            workflow_input=wf["input"],
-            events=events,
-            workflow_status=wf["status"],
-        )
+        t0 = time.perf_counter()
+        with workflow_span(workflow_id, task.get("id"), workflow_type=wf["type"]):
+            outcome = await replay_workflow(
+                workflow_id=workflow_id,
+                workflow_fn=wf_fn,
+                workflow_input=wf["input"],
+                events=events,
+                workflow_status=wf["status"],
+            )
+        REPLAY_DURATION_SECONDS.observe(time.perf_counter() - t0)
 
         if outcome.status == "CANCELLED":
             return WorkflowTaskResult()
@@ -93,7 +99,8 @@ class TaskDispatcher:
 
         token = current_idempotency_key.set(task.get("idempotency_key"))
         try:
-            result = await activity_fn(*call_args, **call_kwargs)
+            with activity_span(task["workflow_id"], task.get("id"), activity_name):
+                result = await activity_fn(*call_args, **call_kwargs)
         finally:
             current_idempotency_key.reset(token)
 

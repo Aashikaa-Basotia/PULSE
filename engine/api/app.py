@@ -7,8 +7,12 @@ from typing import Any, AsyncIterator
 
 import asyncpg
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 
+from engine.observability.logging import configure_logging
+from engine.observability.metrics import refresh_db_metrics
 from engine.store.db import create_db_pool, ensure_json_value, get_database_url
 from engine.store.dlq import (
     DeadLetterNotFoundError,
@@ -21,6 +25,7 @@ from engine.store.schedules import (
     create_schedule,
     list_schedules,
 )
+from engine.store.tasks import list_active_workers
 from engine.store.workflows import (
     WorkflowNotFoundError,
     WorkflowTerminalError,
@@ -28,6 +33,7 @@ from engine.store.workflows import (
     create_workflow,
     get_workflow,
     get_workflow_events,
+    list_workflows,
     signal_workflow,
 )
 
@@ -96,6 +102,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        configure_logging()
         pool = await create_db_pool(dsn)
         if run_startup_migrations:
             await run_migrations(pool)
@@ -106,6 +113,13 @@ def create_app(
             await pool.close()
 
     app = FastAPI(title="PULSE Durable Workflow Engine", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     def _pool(request: Request) -> asyncpg.Pool:
         return request.app.state.db_pool
@@ -121,6 +135,41 @@ def create_app(
                 detail=f"Postgres unavailable: {exc}",
             ) from exc
         return {"status": "ok", "postgres": "ok"}
+
+    @app.get("/metrics")
+    async def metrics(request: Request) -> Response:
+        await refresh_db_metrics(_pool(request))
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    @app.get("/workflows")
+    async def get_workflows(
+        request: Request,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        rows = await list_workflows(_pool(request), status=status, limit=limit)
+        return [_serialize_workflow(row) for row in rows]
+
+    @app.get("/workers")
+    async def get_workers(request: Request, limit: int = 100) -> list[dict[str, Any]]:
+        rows = await list_active_workers(_pool(request), limit=limit)
+        return [
+            {
+                "worker_id": row["worker_id"],
+                "task_id": str(row["task_id"]),
+                "workflow_id": str(row["workflow_id"]),
+                "kind": row["kind"],
+                "activity_name": row["activity_name"],
+                "fencing_token": row["fencing_token"],
+                "lease_expires_at": (
+                    row["lease_expires_at"].isoformat()
+                    if row["lease_expires_at"] is not None
+                    else None
+                ),
+                "status": row["status"],
+            }
+            for row in rows
+        ]
 
     @app.post("/workflows")
     async def start_workflow(

@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #080808;
+  --surface: #171717;
+  --text: #F5F5F5;
+  --muted: #929292;
+  --accent: #B59A62;
+  --danger: #B84A4A;
+  --border: rgba(255, 255, 255, 0.08);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  scroll-behavior: smooth;
+}
+
+@keyframes pulse-dash-move {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.pulse-flow-dash {
+  animation: pulse-dash-move 1.8s linear infinite;
+}
+
+.font-mono,
+code,
+pre {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #080808;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* React Flow minimal monochrome overrides */
+.react-flow__controls-button {
+  background-color: #171717 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  color: #f5f5f5 !important;
+  fill: #f5f5f5 !important;
+}
+
+.react-flow__controls-button:hover {
+  background-color: #222222 !important;
+}
+
+.react-flow__controls-button svg {
+  fill: #d8d8d8 !important;
+}
+
+.react-flow__minimap {
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 6px !important;
+}

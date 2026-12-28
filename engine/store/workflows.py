@@ -183,6 +183,39 @@ async def create_workflow(
             )
 
 
+async def list_workflows(
+    pool: asyncpg.Pool,
+    *,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """List workflows ordered newest first, optionally filtered by status."""
+    async with pool.acquire() as conn:
+        if status is not None:
+            rows = await conn.fetch(
+                """
+                SELECT id, type, client_key, input, status, result, created_at, updated_at
+                FROM workflows
+                WHERE status = $1
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,
+                status.upper(),
+                int(limit),
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT id, type, client_key, input, status, result, created_at, updated_at
+                FROM workflows
+                ORDER BY created_at DESC
+                LIMIT $1
+                """,
+                int(limit),
+            )
+        return [dict(row) for row in rows]
+
+
 async def get_workflow(
     pool: asyncpg.Pool,
     workflow_id: uuid.UUID,

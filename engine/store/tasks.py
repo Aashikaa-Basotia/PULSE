@@ -380,6 +380,35 @@ async def complete_workflow_task_atomic(
             return True
 
 
+async def list_active_workers(
+    pool: asyncpg.Pool,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Return distinct lease_owner workers with their most active/recent leased task."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT ON (lease_owner)
+              lease_owner AS worker_id,
+              id AS task_id,
+              workflow_id,
+              kind,
+              activity_name,
+              fencing_token,
+              lease_expires_at,
+              status
+            FROM tasks
+            WHERE lease_owner IS NOT NULL
+            ORDER BY lease_owner,
+                     CASE WHEN status = 'LEASED' THEN 0 ELSE 1 END,
+                     lease_expires_at DESC NULLS LAST
+            LIMIT $1
+            """,
+            int(limit),
+        )
+        return [dict(row) for row in rows]
+
+
 async def reap_expired_leases(pool: asyncpg.Pool) -> int:
     """Re-queue LEASED tasks whose lease_expires_at has passed."""
     async with pool.acquire() as conn:

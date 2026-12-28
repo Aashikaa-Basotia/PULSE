@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 COPY pyproject.toml .
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir fastapi "uvicorn[standard]" asyncpg redis pydantic croniter httpx
+    && pip install --no-cache-dir fastapi "uvicorn[standard]" asyncpg redis pydantic croniter httpx prometheus-client opentelemetry-api opentelemetry-sdk
 
 COPY engine ./engine
 COPY sdk ./sdk

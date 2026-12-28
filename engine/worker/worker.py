@@ -10,6 +10,8 @@ from typing import Any
 import asyncpg
 
 from engine.core.retry import RetryPolicy, compute_backoff_delay, should_retry
+from engine.observability.logging import log_context
+from engine.observability.metrics import TASK_CLAIMS_TOTAL, TASK_RETRIES_TOTAL
 from engine.store.tasks import (
     claim_task,
     complete_task_atomic,
@@ -102,6 +104,24 @@ class Worker:
         task_id = task["id"]
         fencing_token = task["fencing_token"]
         idempotency_key = task.get("idempotency_key")
+        kind = str(task.get("kind") or "UNKNOWN")
+        TASK_CLAIMS_TOTAL.labels(kind=kind).inc()
+
+        with log_context(
+            workflow_id=task.get("workflow_id"),
+            task_id=task_id,
+            fencing_token=fencing_token,
+            worker_id=self.worker_id,
+        ):
+            return await self._execute_claimed_task(task, task_id, fencing_token, idempotency_key)
+
+    async def _execute_claimed_task(
+        self,
+        task: dict[str, Any],
+        task_id: Any,
+        fencing_token: int,
+        idempotency_key: str | None,
+    ) -> bool:
 
         # Short-circuit activity execution if the outcome is already persisted in Postgres (G4).
         if task.get("kind") == "ACTIVITY" and idempotency_key is not None:
@@ -161,6 +181,7 @@ class Worker:
                     task_max_attempts=task_max_attempts,
                 ):
                     delay = compute_backoff_delay(attempt, self.retry_policy)
+                    TASK_RETRIES_TOTAL.labels(kind=str(task.get("kind") or "UNKNOWN")).inc()
                     await fail_task_atomic(
                         self.pool,
                         task_id=task_id,

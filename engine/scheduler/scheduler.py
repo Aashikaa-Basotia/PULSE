@@ -4,6 +4,7 @@ import asyncio
 
 import asyncpg
 
+from engine.observability.metrics import LEASE_EXPIRATIONS_TOTAL
 from engine.store.schedules import fire_due_schedules
 from engine.store.tasks import reap_expired_leases
 from engine.store.timers import fire_due_timers
@@ -27,7 +28,9 @@ async def run_scheduler_loop(
     """Periodically fire due timers, reap expired leases, and fire due cron schedules."""
     while not stop_event.is_set():
         await fire_due_timers(pool, batch_size=timer_batch_size)
-        await reap_expired_leases(pool)
+        reaped = await reap_expired_leases(pool)
+        if reaped > 0:
+            LEASE_EXPIRATIONS_TOTAL.inc(reaped)
         await fire_due_schedules(pool, batch_size=schedule_batch_size)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)

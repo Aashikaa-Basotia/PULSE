@@ -8,15 +8,13 @@ import uuid
 
 import examples.order_saga  # noqa: F401 — registers order_workflow and its activities
 from engine.core.retry import RetryPolicy
+from engine.observability.logging import configure_logging
 from engine.store.db import create_db_pool, get_database_url
 from engine.store.migrate import run_migrations
 from engine.worker.dispatcher import TaskDispatcher
 from engine.worker.worker import Worker, install_signal_handlers
 
-logging.basicConfig(
-    level=os.environ.get("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-)
+configure_logging()
 logger = logging.getLogger("pulse.worker")
 
 
