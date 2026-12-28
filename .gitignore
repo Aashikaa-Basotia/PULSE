@@ -1,0 +1,29 @@
+# Local-only docs and Antigravity / Graphify tooling (kept locally, not pushed to GitHub)
+SPEC.md
+RULES.md
+.agents/
+graphify-out/
+.graphify*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

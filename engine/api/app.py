@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+import asyncpg
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from pydantic import BaseModel, Field
+
+from engine.store.db import create_db_pool, ensure_json_value, get_database_url
+from engine.store.migrate import run_migrations
+from engine.store.workflows import (
+    WorkflowNotFoundError,
+    WorkflowTerminalError,
+    cancel_workflow,
+    create_workflow,
+    get_workflow,
+    get_workflow_events,
+    signal_workflow,
+)
+
+
+class StartWorkflowRequest(BaseModel):
+    type: str = Field(..., min_length=1)
+    input: dict[str, Any] = Field(default_factory=dict)
+    client_key: str | None = None
+
+
+class SignalWorkflowRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def _serialize_workflow(row: dict[str, Any], *, created: bool | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": str(row["id"]),
+        "type": row["type"],
+        "client_key": row["client_key"],
+        "input": ensure_json_value(row["input"]),
+        "status": row["status"],
+        "result": ensure_json_value(row["result"]) if row["result"] is not None else None,
+        "created_at": row["created_at"].isoformat(),
+        "updated_at": row["updated_at"].isoformat(),
+    }
+    if created is not None:
+        data["created"] = created
+    return data
+
+
+def _serialize_event(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "workflow_id": str(row["workflow_id"]),
+        "seq": row["seq"],
+        "type": row["type"],
+        "payload": ensure_json_value(row["payload"]),
+        "created_at": row["created_at"].isoformat(),
+    }
+
+
+def create_app(
+    database_url: str | None = None,
+    run_startup_migrations: bool = True,
+) -> FastAPI:
+    dsn = database_url or get_database_url()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        pool = await create_db_pool(dsn)
+        if run_startup_migrations:
+            await run_migrations(pool)
+        app.state.db_pool = pool
+        try:
+            yield
+        finally:
+            await pool.close()
+
+    app = FastAPI(title="PULSE Durable Workflow Engine", lifespan=lifespan)
+
+    def _pool(request: Request) -> asyncpg.Pool:
+        return request.app.state.db_pool
+
+    @app.get("/health")
+    async def health(request: Request) -> dict[str, str]:
+        try:
+            async with _pool(request).acquire() as conn:
+                await conn.fetchval("SELECT 1")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Postgres unavailable: {exc}",
+            ) from exc
+        return {"status": "ok", "postgres": "ok"}
+
+    @app.post("/workflows")
+    async def start_workflow(
+        body: StartWorkflowRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        row, created = await create_workflow(
+            _pool(request),
+            workflow_type=body.type,
+            workflow_input=body.input,
+            client_key=body.client_key,
+        )
+        response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        return _serialize_workflow(row, created=created)
+
+    @app.get("/workflows/{workflow_id}")
+    async def read_workflow(workflow_id: uuid.UUID, request: Request) -> dict[str, Any]:
+        row = await get_workflow(_pool(request), workflow_id)
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
+        return _serialize_workflow(row)
+
+    @app.get("/workflows/{workflow_id}/events")
+    async def read_workflow_events(
+        workflow_id: uuid.UUID,
+        request: Request,
+    ) -> list[dict[str, Any]]:
+        try:
+            events = await get_workflow_events(_pool(request), workflow_id)
+        except WorkflowNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return [_serialize_event(ev) for ev in events]
+
+    @app.post("/workflows/{workflow_id}/signal")
+    async def post_signal(
+        workflow_id: uuid.UUID,
+        body: SignalWorkflowRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        try:
+            event = await signal_workflow(
+                _pool(request),
+                workflow_id=workflow_id,
+                name=body.name,
+                payload=body.payload,
+            )
+        except WorkflowNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except WorkflowTerminalError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        return _serialize_event(event)
+
+    @app.post("/workflows/{workflow_id}/cancel")
+    async def post_cancel(workflow_id: uuid.UUID, request: Request) -> dict[str, Any]:
+        try:
+            row = await cancel_workflow(_pool(request), workflow_id)
+        except WorkflowNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _serialize_workflow(row)
+
+    return app
+
+
+app = create_app()
