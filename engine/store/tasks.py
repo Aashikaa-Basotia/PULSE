@@ -64,6 +64,19 @@ async def extend_lease(
         return _parse_updated_count(result) == 1
 
 
+async def get_activity_result(
+    pool: asyncpg.Pool,
+    idempotency_key: str,
+) -> Any | None:
+    """Look up a cached activity result by idempotency_key (workflow_id:command_id)."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT result FROM activity_results WHERE idempotency_key = $1",
+            idempotency_key,
+        )
+        return row["result"] if row is not None else None
+
+
 async def complete_task_atomic(
     pool: asyncpg.Pool,
     task_id: uuid.UUID,
@@ -71,9 +84,14 @@ async def complete_task_atomic(
     event_type: str | None = None,
     event_payload: dict[str, Any] | None = None,
     next_task: dict[str, Any] | None = None,
+    *,
+    idempotency_key: str | None = None,
+    activity_result: Any | None = None,
 ) -> bool:
     """Complete a task atomically inside one Postgres transaction with fencing verification.
 
+    Optionally writes activity_results (ON CONFLICT DO NOTHING), appends an event,
+    and enqueues a follow-up task in the same transaction.
     Returns True if this worker won the completion, False if its fencing token was stale.
     """
     async with pool.acquire() as conn:
@@ -83,7 +101,7 @@ async def complete_task_atomic(
                 UPDATE tasks
                 SET status = 'DONE'
                 WHERE id = $1 AND fencing_token = $2 AND status = 'LEASED'
-                RETURNING workflow_id
+                RETURNING workflow_id, idempotency_key
                 """,
                 task_id,
                 fencing_token,
@@ -92,6 +110,18 @@ async def complete_task_atomic(
                 return False
 
             workflow_id = row["workflow_id"]
+            resolved_key = idempotency_key or row["idempotency_key"]
+
+            if resolved_key is not None and activity_result is not None:
+                await conn.execute(
+                    """
+                    INSERT INTO activity_results (idempotency_key, result)
+                    VALUES ($1, $2)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    """,
+                    resolved_key,
+                    activity_result,
+                )
 
             if event_type is not None:
                 await append_event(
@@ -100,6 +130,124 @@ async def complete_task_atomic(
                     event_type,
                     event_payload if event_payload is not None else {},
                 )
+
+            if next_task is not None:
+                next_id = next_task.get("id") or uuid.uuid4()
+                next_wf_id = next_task.get("workflow_id") or workflow_id
+                await conn.execute(
+                    """
+                    INSERT INTO tasks (
+                      id,
+                      workflow_id,
+                      kind,
+                      command_id,
+                      activity_name,
+                      args,
+                      idempotency_key,
+                      status,
+                      max_attempts
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING', $8)
+                    """,
+                    next_id,
+                    next_wf_id,
+                    next_task["kind"],
+                    next_task.get("command_id"),
+                    next_task.get("activity_name"),
+                    next_task.get("args"),
+                    next_task.get("idempotency_key"),
+                    int(next_task.get("max_attempts", 5)),
+                )
+
+            return True
+
+
+async def fail_task_atomic(
+    pool: asyncpg.Pool,
+    task_id: uuid.UUID,
+    fencing_token: int,
+    error_msg: str,
+    *,
+    retry_delay_seconds: float | None = None,
+    dead_letter: bool = False,
+    command_id: int | None = None,
+    next_task: dict[str, Any] | None = None,
+) -> bool:
+    """Record a task failure atomically with fencing verification.
+
+    If dead_letter=False: re-queues task as PENDING with run_at = now() + retry_delay_seconds.
+    If dead_letter=True: marks task DEAD, inserts into dead_letters, appends ActivityFailed,
+    and optionally enqueues next_task — all in one transaction.
+    """
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if not dead_letter:
+                delay = float(retry_delay_seconds or 0.0)
+                result = await conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'PENDING',
+                        run_at = now() + make_interval(secs => $3),
+                        last_error = $4,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL
+                    WHERE id = $1 AND fencing_token = $2 AND status = 'LEASED'
+                    """,
+                    task_id,
+                    fencing_token,
+                    delay,
+                    error_msg,
+                )
+                return _parse_updated_count(result) == 1
+
+            row = await conn.fetchrow(
+                """
+                UPDATE tasks
+                SET status = 'DEAD',
+                    last_error = $3,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL
+                WHERE id = $1 AND fencing_token = $2 AND status = 'LEASED'
+                RETURNING workflow_id, command_id, activity_name, args, attempt
+                """,
+                task_id,
+                fencing_token,
+                error_msg,
+            )
+            if row is None:
+                return False
+
+            workflow_id = row["workflow_id"]
+            resolved_command_id = command_id if command_id is not None else row["command_id"]
+
+            await conn.execute(
+                """
+                INSERT INTO dead_letters (task_id, workflow_id, activity_name, args, attempts, last_error)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (task_id) DO UPDATE SET
+                  attempts = EXCLUDED.attempts,
+                  last_error = EXCLUDED.last_error,
+                  died_at = now()
+                """,
+                task_id,
+                workflow_id,
+                row["activity_name"],
+                row["args"],
+                row["attempt"],
+                error_msg,
+            )
+
+            await append_event(
+                conn,
+                workflow_id,
+                "ActivityFailed",
+                {
+                    "command_id": resolved_command_id,
+                    "activity_name": row["activity_name"],
+                    "error": error_msg,
+                    "attempts": row["attempt"],
+                },
+            )
 
             if next_task is not None:
                 next_id = next_task.get("id") or uuid.uuid4()

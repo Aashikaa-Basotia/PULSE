@@ -9,6 +9,11 @@ from fastapi import FastAPI, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from engine.store.db import create_db_pool, ensure_json_value, get_database_url
+from engine.store.dlq import (
+    DeadLetterNotFoundError,
+    list_dead_letters,
+    redrive_dead_letter,
+)
 from engine.store.migrate import run_migrations
 from engine.store.workflows import (
     WorkflowNotFoundError,
@@ -151,6 +156,37 @@ def create_app(
         except WorkflowNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         return _serialize_workflow(row)
+
+    @app.get("/dlq")
+    async def get_dlq(request: Request, limit: int = 50) -> list[dict[str, Any]]:
+        rows = await list_dead_letters(_pool(request), limit=limit)
+        return [
+            {
+                "task_id": str(row["task_id"]),
+                "workflow_id": str(row["workflow_id"]) if row["workflow_id"] is not None else None,
+                "activity_name": row["activity_name"],
+                "args": ensure_json_value(row["args"]) if row["args"] is not None else None,
+                "attempts": row["attempts"],
+                "last_error": row["last_error"],
+                "died_at": row["died_at"].isoformat(),
+            }
+            for row in rows
+        ]
+
+    @app.post("/dlq/{task_id}/redrive")
+    async def post_redrive_dlq(task_id: uuid.UUID, request: Request) -> dict[str, Any]:
+        try:
+            row = await redrive_dead_letter(_pool(request), task_id)
+        except DeadLetterNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return {
+            "id": str(row["id"]),
+            "workflow_id": str(row["workflow_id"]),
+            "kind": row["kind"],
+            "status": row["status"],
+            "attempt": row["attempt"],
+            "last_error": row["last_error"],
+        }
 
     return app
 

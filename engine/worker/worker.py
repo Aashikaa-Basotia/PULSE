@@ -9,7 +9,14 @@ from typing import Any
 
 import asyncpg
 
-from engine.store.tasks import claim_task, complete_task_atomic, extend_lease
+from engine.core.retry import RetryPolicy, compute_backoff_delay, should_retry
+from engine.store.tasks import (
+    claim_task,
+    complete_task_atomic,
+    extend_lease,
+    fail_task_atomic,
+    get_activity_result,
+)
 
 
 @dataclass(slots=True)
@@ -19,6 +26,7 @@ class TaskResult:
     event_type: str | None = None
     event_payload: dict[str, Any] | None = None
     next_task: dict[str, Any] | None = None
+    activity_result: Any | None = None
 
 
 TaskHandler = Callable[[dict[str, Any]], Awaitable[TaskResult | None]]
@@ -26,7 +34,7 @@ CompletionCallback = Callable[[dict[str, Any], bool], Awaitable[None]]
 
 
 class Worker:
-    """Polling worker loop with lease heartbeats and fencing-token completion."""
+    """Polling worker loop with lease heartbeats, fencing tokens, idempotency cache, and retries."""
 
     def __init__(
         self,
@@ -37,6 +45,7 @@ class Worker:
         lease_seconds: float = 30.0,
         heartbeat_interval: float | None = None,
         poll_interval: float = 0.05,
+        retry_policy: RetryPolicy | None = None,
         on_complete: CompletionCallback | None = None,
     ) -> None:
         self.pool = pool
@@ -47,6 +56,7 @@ class Worker:
             heartbeat_interval if heartbeat_interval is not None else lease_seconds / 3.0
         )
         self.poll_interval = poll_interval
+        self.retry_policy = retry_policy or RetryPolicy()
         self.on_complete = on_complete
 
     async def _heartbeat_loop(
@@ -79,8 +89,31 @@ class Worker:
 
         task_id = task["id"]
         fencing_token = task["fencing_token"]
-        lease_lost = asyncio.Event()
+        idempotency_key = task.get("idempotency_key")
 
+        # Short-circuit activity execution if the outcome is already persisted in Postgres (G4).
+        if task.get("kind") == "ACTIVITY" and idempotency_key is not None:
+            cached = await get_activity_result(self.pool, idempotency_key)
+            if cached is not None:
+                won = await complete_task_atomic(
+                    self.pool,
+                    task_id=task_id,
+                    fencing_token=fencing_token,
+                    event_type="ActivityCompleted",
+                    event_payload={
+                        "command_id": task.get("command_id"),
+                        "result": cached,
+                        "cached": True,
+                    },
+                    next_task={"workflow_id": task["workflow_id"], "kind": "WORKFLOW"},
+                    idempotency_key=idempotency_key,
+                    activity_result=cached,
+                )
+                if self.on_complete is not None:
+                    await self.on_complete(task, won)
+                return True
+
+        lease_lost = asyncio.Event()
         heartbeat = asyncio.create_task(
             self._heartbeat_loop(task_id, fencing_token, lease_lost)
         )
@@ -104,7 +137,40 @@ class Worker:
                     await self.on_complete(task, False)
                 return True
 
-            result = handler_task.result() or TaskResult()
+            try:
+                result = handler_task.result() or TaskResult()
+            except Exception as exc:
+                attempt = int(task.get("attempt") or 1)
+                task_max_attempts = task.get("max_attempts")
+                if should_retry(
+                    attempt,
+                    exc,
+                    self.retry_policy,
+                    task_max_attempts=task_max_attempts,
+                ):
+                    delay = compute_backoff_delay(attempt, self.retry_policy)
+                    await fail_task_atomic(
+                        self.pool,
+                        task_id=task_id,
+                        fencing_token=fencing_token,
+                        error_msg=f"{type(exc).__name__}: {exc}",
+                        retry_delay_seconds=delay,
+                        dead_letter=False,
+                        command_id=task.get("command_id"),
+                    )
+                else:
+                    await fail_task_atomic(
+                        self.pool,
+                        task_id=task_id,
+                        fencing_token=fencing_token,
+                        error_msg=f"{type(exc).__name__}: {exc}",
+                        dead_letter=True,
+                        command_id=task.get("command_id"),
+                    )
+                if self.on_complete is not None:
+                    await self.on_complete(task, False)
+                return True
+
             won = await complete_task_atomic(
                 self.pool,
                 task_id=task_id,
@@ -112,6 +178,8 @@ class Worker:
                 event_type=result.event_type,
                 event_payload=result.event_payload,
                 next_task=result.next_task,
+                idempotency_key=idempotency_key,
+                activity_result=result.activity_result,
             )
             if self.on_complete is not None:
                 await self.on_complete(task, won)
